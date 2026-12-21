@@ -43,6 +43,30 @@
     XCTAssertNotNil([PeachCollector publisherNamed:PUBLISHER_NAME], "PeachCollector publisher was not added");
 }
 
+- (void)testBackgroundCleanupDoesNotInvalidateAFiringPublisherTimer {
+    PeachCollectorQueue *queue = [PeachCollectorQueue new];
+    XCTestExpectation *cleaned = [self expectationWithDescription:@"Timer cancelled after delivery"];
+    // A repeating timer stays valid after fire unless the queue actually cancels it.
+    NSTimer *timer = [NSTimer timerWithTimeInterval:60 repeats:YES block:^(NSTimer *sender) {
+        dispatch_semaphore_t requested = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            [queue cleanTimers];
+            dispatch_semaphore_signal(requested);
+        });
+        XCTAssertEqual(dispatch_semaphore_wait(requested, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+        XCTAssertTrue(sender.isValid);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            XCTAssertFalse(sender.isValid);
+            [cleaned fulfill];
+        });
+    }];
+    [[queue valueForKey:@"publisherTimers"] setObject:timer forKey:PUBLISHER_NAME];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    [timer fire];
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+    [timer invalidate];
+}
+
 - (void)testPublisherConfiguration {
     
     PeachCollectorPublisher *publisher = [PeachCollector publisherNamed:PUBLISHER_NAME];
