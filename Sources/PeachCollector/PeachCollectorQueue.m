@@ -16,7 +16,8 @@
 
 @interface PeachCollectorQueue()
 
-@property (nonatomic, strong) NSMutableDictionary *publisherTimers;
+// The main run loop owns both the timers and their registry.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSTimer *> *publisherTimers;
 @property (nonatomic, strong) NSMutableDictionary *numberOfFailures;
 @property (nonatomic) UIBackgroundTaskIdentifier backgroundTask;
 @property (nonatomic) NSInteger ongoingRequests;
@@ -172,7 +173,7 @@
         if (!lastPublishingHasFailed && (eventsStatuses.count >= publisher.maxEventsPerBatch || publisher.interval == 0) && !hasTooManyEvents) {
             [self sendEventsToPublisherNamed:publisherName];
         }
-        else if ([self.publisherTimers objectForKey:publisherName] == nil) {
+        else {
             [self startTimerForPublisherNamed:publisherName followPolicy:hasTooManyEvents];
         }
     }];
@@ -181,6 +182,7 @@
 - (void)sendEventsToPublisherWithTimer:(NSTimer *)timer
 {
     NSString *publisherName = [[timer userInfo] objectForKey:@"publisherName"];
+    [self.publisherTimers removeObjectForKey:publisherName];
     [self sendEventsToPublisherNamed:publisherName];
 }
 
@@ -196,11 +198,10 @@
         if (eventsStatuses.count == 0) return;
         
         PeachCollectorPublisher *publisher = [PeachCollector publisherNamed:publisherName];
-        NSTimer *timer = [self.publisherTimers objectForKey:publisherName];
-        if (timer) {
-            [timer invalidate];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.publisherTimers[publisherName] invalidate];
             [self.publisherTimers removeObjectForKey:publisherName];
-        }
+        });
         
         NSMutableArray *events = [NSMutableArray new];
         for (PeachCollectorPublisherEventStatus *eventStatus in eventsStatuses) {
@@ -295,13 +296,17 @@
 {
     NSInteger interval = [self intervalForPublisherNamed:publisherName followPolicy:shouldFollowPolicy];
     
-    NSTimer *timer = [NSTimer timerWithTimeInterval:interval
-                                             target:self
-                                           selector:@selector(sendEventsToPublisherWithTimer:)
-                                           userInfo:@{@"publisherName":publisherName}
-                                            repeats:NO];
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-    [self.publisherTimers setObject:timer forKey:publisherName];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.publisherTimers[publisherName]) return;
+
+        NSTimer *timer = [NSTimer timerWithTimeInterval:interval
+                                                target:self
+                                              selector:@selector(sendEventsToPublisherWithTimer:)
+                                              userInfo:@{@"publisherName":publisherName}
+                                               repeats:NO];
+        self.publisherTimers[publisherName] = timer;
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    });
 }
 
 - (void)flush
@@ -331,7 +336,15 @@
     }
 }
 
-- (void)cleanTimers{
+- (void)cleanTimers
+{
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self cleanTimers];
+        });
+        return;
+    }
+
     for (NSTimer *timer in [self.publisherTimers allValues]) {
         [timer invalidate];
     }
